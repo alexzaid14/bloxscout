@@ -1,35 +1,18 @@
 name: ingest
 
-# Hosted-data ingestion worker. Every ~30 minutes: discover games, snapshot
-# them, roll up, recompute views, validate, and push the result to the
-# public bloxscout-data repo (which clients read via raw.githubusercontent).
-#
-# Variante de Zaid: guarda los datos en la rama `data` de ESTE mismo repo con
-# GITHUB_TOKEN (no caduca, no requiere token personal). Repo público => Actions gratis.
+# Versión simplificada (Zaid): un solo trabajo, sin concurrency ni tareas extra.
+# Guarda los datos en la rama `data` de este repo con GITHUB_TOKEN.
 
 on:
   schedule:
-    - cron: "7 * * * *" # ingest cada hora (GH cron jitters; rows carry true capture times)
-    - cron: "17 3 * * 1" # weekly data-repo history squash
-    - cron: "23 4 1 * *" # monthly keepalive (re-enable if auto-disabled)
+    - cron: "7 * * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/ingest.yml']
 
 permissions:
   contents: write
-  issues: write
-  actions: write
-
-concurrency:
-  group: ingest
-  cancel-in-progress: false
 
 jobs:
   ingest:
-    name: snapshot and publish
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.schedule == '7 * * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -102,80 +85,3 @@ jobs:
           git commit -m "ingest: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push
 
-      - name: Open or update tracking issue on failure
-        if: failure()
-        uses: actions/github-script@v7
-        env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        with:
-          script: |
-            const titlePrefix = "Ingestion pipeline failed";
-            const today = new Date().toISOString().slice(0, 10);
-            const runUrl = process.env.RUN_URL;
-            const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
-            const existing = await github.paginate(github.rest.issues.listForRepo, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: "open",
-              labels: "ingest-failure",
-              per_page: 100,
-            });
-            const recent = existing.find((i) =>
-              i.title.startsWith(titlePrefix) &&
-              new Date(i.created_at).getTime() >= sevenDaysAgoMs
-            );
-            const body = `Ingestion run failed.\n\nRun: ${runUrl}`;
-            if (recent) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: recent.number,
-                body,
-              });
-            } else {
-              await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title: `${titlePrefix} (${today})`,
-                body,
-                labels: ["bug", "ingest-failure"],
-              });
-            }
-
-  squash-data-history:
-    name: weekly data-repo history squash
-    if: github.event.schedule == '17 3 * * 1'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout bloxscout-data (full)
-        uses: actions/checkout@v4
-        with:
-          ref: data
-          path: data
-          fetch-depth: 0
-
-      - name: Squash history to a single commit
-        shell: bash
-        run: |
-          cd data
-          git config user.name "bloxscout-ingest[bot]"
-          git config user.email "ingest@bloxscout.invalid"
-          git checkout --orphan squashed
-          git add -A
-          git commit -m "dataset snapshot $(date -u +%Y-%m-%d) (history squashed weekly)"
-          git push --force origin squashed:data
-
-  keepalive:
-    name: monthly workflow keepalive
-    if: github.event.schedule == '23 4 1 * *'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      # Scheduled workflows are auto-disabled after 60 days without activity
-      # in THIS repo (data pushes go to bloxscout-data, which doesn't count).
-      # Re-enabling explicitly resets that clock.
-      - name: Re-enable this workflow
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/ingest.yml/enable"
-        env:
-          GH_TOKEN: ${{ github.token }}
